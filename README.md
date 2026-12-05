@@ -1,4 +1,4 @@
-#Api-Core — NoaPay Go SDK
+# Bundle-Kit — NoaPay Go SDK
 
 Go SDK for the **NoaPay** card-to-card payment gateway — version `v1.0.0`.
 
@@ -16,7 +16,7 @@ Go SDK for the **NoaPay** card-to-card payment gateway — version `v1.0.0`.
 ## 📦 Install
 
 ```bash
-go get github.com/DevParsi/Api-Core/noapay@NoaPay
+go get github.com/DevParsi/bundle-kit/noapay@main
 ```
 
 ---
@@ -30,7 +30,7 @@ export NOAPAY_BASE_URL="https://noapay.org"   # optional
 ```
 
 ```go
-import "github.com/DevParsi/Api-Core/noapay"
+import "github.com/DevParsi/bundle-kit/noapay"
 
 cfg, err := noapay.FromEnv()
 if err != nil {
@@ -57,8 +57,8 @@ cfg := &noapay.Config{
 
 ```go
 import (
-    "github.com/DevParsi/Api-Core/noapay"
-    "github.com/DevParsi/Api-Core/noapay/v1"
+    "github.com/DevParsi/bundle-kit/noapay"
+    "github.com/DevParsi/bundle-kit/noapay/v1"
 )
 
 cli := v1.New(cfg)
@@ -94,7 +94,7 @@ http.Redirect(w, r, inv.PaymentURL, http.StatusSeeOther) // 303
 ```go
 import (
     "github.com/gin-gonic/gin"
-    ginnoapay "github.com/DevParsi/Api-Core/noapay/gin"
+    ginnoapay "github.com/DevParsi/bundle-kit/noapay/gin"
 )
 
 type deliveryDB struct{ /* *sql.DB */ }
@@ -153,7 +153,7 @@ me, err := cli.Me(ctx)
 ### 1) Check capabilities
 
 ```go
-import "github.com/DevParsi/Api-Core/noapay/v2"
+import "github.com/DevParsi/bundle-kit/noapay/v2"
 
 cli := v2.New(cfg)
 caps, err := cli.Capabilities(ctx)
@@ -279,15 +279,17 @@ if stored != incoming { /* ignore */ }
 ## 📁 Package layout
 
 ```
-noapay/
-├── config.go
-├── errors.go
-├── client.go
-├── webhook.go
-├── webhook_test.go
-├── v1/{types.go, client.go}
-├── v2/{signing.go, types.go, client.go}
-└── gin/webhook.go
+bundle-kit/
+├── go.mod
+└── noapay/
+    ├── config.go
+    ├── errors.go
+    ├── client.go
+    ├── webhook.go
+    ├── webhook_test.go
+    ├── v1/{types.go, client.go}
+    ├── v2/{signing.go, types.go, client.go}
+    └── gin/webhook.go
 ```
 
 ---
@@ -310,6 +312,5 @@ noapay/
 ## 📞 Support
 
 - Telegram: [@Dev_Parsi](https://t.me/Dev_Parsi)
-- Source: [github.com/DevParsi/Api-Core/tree/NoaPay/noapay](https://github.com/DevParsi/Api-Core/tree/NoaPay/noapay)
+- Source: [github.com/DevParsi/bundle-kit/tree/main/noapay](https://github.com/DevParsi/bundle-kit/tree/main/noapay)
 - NoaPay docs (Persian): [https://noapay.org/docs](https://noapay.org/docs)
-
