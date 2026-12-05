@@ -1,6 +1,8 @@
-# Api-Core — NoaPay Go SDK
+# Bundle-Kit — کیت توسعه NoaPay برای زبان Go
 
-SDK کامل برای اتصال به درگاه پرداخت کارت‌به‌کارت **NoaPay (نوآپی)** — نسخه `v1.0.0`.
+SDK رسمی و کامل برای اتصال به درگاه پرداخت کارت‌به‌کارت **NoaPay (نوآپی)** — نسخه `v1.0.0`.
+
+این پکیج از هر دو نسخه API پشتیبانی می‌کند:
 
 | بخش | کاربرد | پکیج |
 |---|---|---|
@@ -16,12 +18,14 @@ SDK کامل برای اتصال به درگاه پرداخت کارت‌به‌
 ## 📦 نصب
 
 ```bash
-go get github.com/DevParsi/Api-Core/noapay@NoaPay
+go get github.com/DevParsi/bundle-kit/noapay@main
 ```
 
 ---
 
 ## ⚙️ پیکربندی
+
+مقادیر را از متغیرهای محیطی بخوانید:
 
 ```bash
 export NOAPAY_API_KEY="کلید 64 کاراکتری hex"
@@ -30,7 +34,7 @@ export NOAPAY_BASE_URL="https://noapay.org"   # اختیاری
 ```
 
 ```go
-import "github.com/DevParsi/Api-Core/noapay"
+import "github.com/DevParsi/bundle-kit/noapay"
 
 cfg, err := noapay.FromEnv()
 if err != nil {
@@ -38,7 +42,7 @@ if err != nil {
 }
 ```
 
-یا دستی:
+اگر می‌خواهید مقادیر را دستی بدهید:
 
 ```go
 cfg := &noapay.Config{
@@ -51,14 +55,14 @@ cfg := &noapay.Config{
 
 ---
 
-## 🌐 وب‌سایت — API v1
+## 🌐 استفاده در وب‌سایت — API v1
 
-### ۱) ساخت فاکتور و ریدایرکت
+### ۱) ساخت فاکتور و ریدایرکت کاربر
 
 ```go
 import (
-    "github.com/DevParsi/Api-Core/noapay"
-    "github.com/DevParsi/Api-Core/noapay/v1"
+    "github.com/DevParsi/bundle-kit/noapay"
+    "github.com/DevParsi/bundle-kit/noapay/v1"
 )
 
 cli := v1.New(cfg)
@@ -68,7 +72,7 @@ reuse := false
 inv, err := cli.CreateInvoice(ctx, v1.CreateRequest{
     Amount:         &amount,
     PaymentChannel: "web",
-    Metadata:       "order-1001",
+    Metadata:       "order-1001",                    // شناسه سفارش شما
     ReturnURL:      "https://shop.example.com/orders/1001",
     Reuse:          &reuse,
 })
@@ -80,27 +84,35 @@ if err != nil {
     return
 }
 
-// ذخیره در دیتابیس: inv.InvoiceToken, inv.TotalToman, inv.ExpiresAt
+// ذخیره در دیتابیس سفارش شما:
+// inv.InvoiceToken, inv.TotalToman, inv.ExpiresAt
+
+// مهم: همیشه به payment_url که سرور برگردانده ریدایرکت کنید
 http.Redirect(w, r, inv.PaymentURL, http.StatusSeeOther) // 303
 ```
 
-- همیشه `PaymentChannel: "web"` بفرستید.
-- مبلغ به **تومان** و **عدد صحیح**.
-- `Reuse: false` تا فاکتور منقضی احیا نشود.
-- به کاربر **`TotalToman`** نشان دهید (نه `Amount`).
+**نکات مهم:**
+- برای وب‌سایت همیشه `PaymentChannel: "web"` بفرستید.
+- مبلغ را به **تومان** (نه ریال) و به‌صورت **عدد صحیح** بفرستید.
+- `Reuse: false` بفرستید تا فاکتور منقضی‌شده دوباره احیا نشود.
+- به کاربر همیشه **`TotalToman`** (نه `Amount`) را نشان دهید — ممکن است چند تومان بیشتر باشد.
 
 ### ۲) دریافت webhook
+
+از هندلر آماده‌ی Gin استفاده کنید:
 
 ```go
 import (
     "github.com/gin-gonic/gin"
-    ginnoapay "github.com/DevParsi/Api-Core/noapay/gin"
+    ginnoapay "github.com/DevParsi/bundle-kit/noapay/gin"
 )
 
-type deliveryDB struct{ /* *sql.DB */ }
+// DeliveryStore برای جلوگیری از پردازش تکراری
+type deliveryDB struct{ /* *sql.DB یا *gorm.DB */ }
 
 func (d *deliveryDB) Seen(id string) (bool, error) {
-    return d.insertIfNotExists(id) // اتمیک INSERT
+    // باید به‌صورت اتمی INSERT کند؛ اگر collision بود true برگرداند
+    return d.insertIfNotExists(id)
 }
 
 r := gin.Default()
@@ -118,44 +130,57 @@ r.POST("/noapay/webhook", ginnoapay.WebhookHandler(ginnoapay.HandlerOptions{
              evt.Event == "invoice.cancelled":
             return markOrderFailed(evt.MetadataString())
         }
-        return nil
+        return nil // ping یا رویداد ناشناخته
     },
 }))
 ```
 
-هندلر خودکار: بدنه خام → تأیید امضا (۳۰۰s) → dedupe با `X-Starbot-Delivery` → پاسخ ۲۰۰ تا ۳ ثانیه.
+هندلر به‌طور خودکار:
+- بدنه‌ی خام را می‌خواند
+- امضای `X-Starbot-Signature-V2` را با پنجره‌ی ۳۰۰ ثانیه بررسی می‌کند
+- با `X-Starbot-Delivery` تکراری‌ها را رد می‌کند
+- حداکثر ۳ ثانیه به `OnEvent` فرصت می‌دهد و سپس ۲۰۰ برمی‌گرداند
 
-### ۳) بررسی وضعیت
+### ۳) بررسی وضعیت (return_url یا reconcile)
 
 ```go
 inv, err := cli.GetInvoice(ctx, invoiceToken)
+if err != nil { /* ... */ }
 
 switch {
-case inv.IsPaid():        // confirmed یا completed → پرداخت شده
-case inv.IsUnderReview(): // status == "paid" → در حال بررسی، هنوز پرداخت نشده
-case inv.IsFailed():      // rejected یا expired
-default:                  // pending یا opened
+case inv.IsPaid():
+    // confirmed یا completed → پرداخت شده
+case inv.IsUnderReview():
+    // status == "paid" → رسید ارسال شده، در حال بررسی (هنوز پرداخت نشده!)
+case inv.IsFailed():
+    // rejected یا expired
+default:
+    // pending یا opened
 }
 ```
 
-> 🚨 در v1 `status == "paid"` یعنی «رسید آپلود شده، در حال بررسی». فقط `confirmed` و `completed` یعنی پرداخت.
+> 🚨 **قانون طلایی:** `status == "paid"` در v1 به معنای «رسید آپلود شده، در حال بررسی» است، نه پرداخت‌شده. فقط `confirmed` و `completed` یعنی پرداخت واقعی.
 
-### ۴) بررسی سلامت
+### ۴) بررسی سلامت کلید
 
 ```go
 me, err := cli.Me(ctx)
+// me.ApprovalStatus, me.WalletBalance, me.Stats
 ```
 
 ---
 
-## 🤖 ربات تلگرام — API v2
+## 🤖 استفاده در ربات تلگرام — API v2
+
+v2 برای وقتی است که خودتان کارت و مبلغ را در UI نشان می‌دهید و رسید را آپلود می‌کنید.
 
 ### ۱) بررسی قابلیت‌ها
 
 ```go
-import "github.com/DevParsi/Api-Core/noapay/v2"
+import "github.com/DevParsi/bundle-kit/noapay/v2"
 
 cli := v2.New(cfg)
+
 caps, err := cli.Capabilities(ctx)
 if err != nil || !caps.Enabled {
     log.Fatal("v2 برای این کلید فعال نیست")
@@ -166,19 +191,26 @@ if err != nil || !caps.Enabled {
 
 ```go
 amount := 150000
-uid := int64(123456789)
+uid := int64(123456789) // آیدی عددی تلگرام خریدار
 
 inv, reused, err := cli.CreateInvoice(ctx, v2.CreateRequest{
     UserTelegramID: &uid,
     AmountToman:    &amount,
     ExternalRef:    "order-1001",
     OnOpenInvoice:  "reject",
-}, "order-1001") // Idempotency-Key
+}, "order-1001") // Idempotency-Key (تکرار امن)
+```
 
+سپس در UI تلگرام:
+
+```go
+// شماره کارت و مبلغ دقیق را به کاربر نشان دهید
 msg := fmt.Sprintf(
     "کارت: %s\nبه نام: %s\nمبلغ: %d ریال\nانقضا: %s",
-    inv.Card.Number, inv.Card.Holder,
-    inv.Amount.TotalRial, inv.Validity.ExpiresAt,
+    inv.Card.Number,
+    inv.Card.Holder,
+    inv.Amount.TotalRial,
+    inv.Validity.ExpiresAt,
 )
 ```
 
@@ -189,6 +221,7 @@ f, _ := os.Open("receipt.jpg")
 defer f.Close()
 
 inv, err := cli.UploadReceipt(ctx, inv.ID, f, "receipt.jpg")
+// status → "under_review"
 ```
 
 ### ۴) لغو فاکتور
@@ -203,17 +236,21 @@ inv, alreadyCancelled, err := cli.CancelInvoice(ctx, inv.ID)
 |---|---|
 | `awaiting_payment` | در انتظار پرداخت |
 | `under_review` | رسید ارسال شده، در حال بررسی |
-| `paid` | ✅ پرداخت شده (در v2 واقعاً پرداخت است) |
+| `paid` | ✅ پرداخت شده (در v2 این **واقعاً** پرداخت است) |
 | `rejected` | رد شده |
-| `partial_payment` | پرداخت ناقص (`amount.remaining_toman`) |
+| `partial_payment` | پرداخت ناقص (مبلغ باقی‌مانده در `amount.remaining_toman`) |
 | `expired` | منقضی |
 | `cancelled` | لغو شده |
 
 ---
 
-## 🔐 تأیید دستی webhook
+## 🔐 تأیید دستی امضای webhook
+
+اگر نمی‌خواهید از هندلر Gin استفاده کنید:
 
 ```go
+import "github.com/DevParsi/bundle-kit/noapay"
+
 func myWebhook(w http.ResponseWriter, r *http.Request) {
     raw, _ := io.ReadAll(r.Body)
     sig := r.Header.Get("X-Starbot-Signature-V2")
@@ -225,90 +262,106 @@ func myWebhook(w http.ResponseWriter, r *http.Request) {
 
     var evt noapay.Event
     json.Unmarshal(raw, &evt)
+
     if evt.IsPaid() {
         markPaid(evt.MetadataString(), evt.TotalToman)
     }
+
     w.WriteHeader(http.StatusOK)
 }
 ```
 
-> ⚠️ همیشه بدنه‌ی خام. در Gin از `c.GetRawData()` نه `ShouldBindJSON`.
+> ⚠️ همیشه از **بدنه‌ی خام** استفاده کنید، نه از JSON دوباره‌سازی‌شده. اگر از Gin استفاده می‌کنید `c.GetRawData()` بزنید، نه `ShouldBindJSON`.
 
 ---
 
-## 🧯 خطاها
+## 🧯 مدیریت خطاها
+
+همه‌ی خطاهای API یک `*noapay.APIError` برمی‌گردانند:
 
 ```go
 var apiErr *noapay.APIError
 if errors.As(err, &apiErr) {
     switch apiErr.Code {
     case "RATE_LIMIT_EXCEEDED":
-        // retry after retry_after
+        // بعد از retry_after دوباره تلاش کنید
     case "OPEN_INVOICE_EXISTS":
-        // data.open_invoice
+        // data شامل open_invoice است
     case "NO_OWNER_CARDS", "OWNER_CARDS_PENDING":
-        // own-card: کارت تأیید نشده
+        // در حالت own-card باید کارت اضافه/تأیید شود
     default:
         log.Printf("NoaPay: %s (%d) %s", apiErr.Code, apiErr.StatusCode, apiErr.Message)
     }
 }
 
-if apiErr.IsRetryable() { // 429 یا 5xx
+// retry فقط برای 429 و 5xx
+if apiErr.IsRetryable() {
     // retry with backoff
 }
 ```
 
-همیشه روی `Code` تصمیم بگیرید نه `Message`.
+همیشه روی `Code` (پایدار) تصمیم بگیرید، نه روی `Message` (ممکن است تغییر کند).
 
 ---
 
-## 💰 قوانین پولی
+## 💰 نکات پولی
 
-- همه مبالغ **تومان** و **عدد صحیح**.
-- پاسخ‌ها: عدد (`150000`) یا رشته (`"150000.00"`). پکیج از `json.Number` استفاده می‌کند.
-- مقایسه در webhook:
+- همه‌ی مبالغ در **تومان** هستند و به‌صورت **عدد صحیح** ارسال می‌شوند.
+- در پاسخ‌ها، مبالغ می‌توانند هم عدد (`150000`) باشند و هم رشته‌ی اعشاری (`"150000.00"`). پکیج از `json.Number` استفاده می‌کند تا هر دو را بپذیرد.
+- برای مقایسه در webhook: `Number(evt.TotalToman) == Number(stored)`.
 
 ```go
 stored, _ := strconv.ParseFloat(order.TotalToman, 64)
 incoming, _ := strconv.ParseFloat(evt.TotalToman, 64)
-if stored != incoming { /* نادیده بگیر */ }
+if stored != incoming {
+    // مبلغ ناهماهنگ → نادیده بگیرید
+}
 ```
 
 ---
 
-## 📁 ساختار
+## 📁 ساختار پکیج
 
 ```
-noapay/
-├── config.go
-├── errors.go
-├── client.go
-├── webhook.go
-├── webhook_test.go
-├── v1/{types.go, client.go}
-├── v2/{signing.go, types.go, client.go}
-└── gin/webhook.go
+bundle-kit/
+├── go.mod
+└── noapay/
+    ├── config.go          پیکربندی + FromEnv
+    ├── errors.go          APIError + Envelope
+    ├── client.go          HTTP client مشترک
+    ├── webhook.go         تأیید امضا + Event
+    ├── webhook_test.go    تست vector رسمی spec
+    ├── v1/
+    │   ├── types.go       CreateRequest, Invoice, MeResponse
+    │   └── client.go      CreateInvoice, GetInvoice, Me
+    ├── v2/
+    │   ├── signing.go     canonical string + HMAC
+    │   ├── types.go       CreateRequest, Invoice, Card, Capabilities
+    │   └── client.go      Capabilities, CreateInvoice, GetInvoice,
+    │                       UploadReceipt, CancelInvoice
+    └── gin/
+        └── webhook.go     WebhookHandler + DeliveryStore
 ```
 
 ---
 
 ## ✅ چک‌لیست ادغام
 
-- [ ] `NOAPAY_API_KEY` و `NOAPAY_WEBHOOK_SECRET` در env سرور
-- [ ] return host و webhook URL در داشبورد NoaPay
-- [ ] own-card: کارت تأیید‌شده + اتصال تلگرام
-- [ ] webhook عمومی `https://`
-- [ ] استفاده از `payment_url` برگشتی
-- [ ] نمایش `TotalToman` به کاربر
-- [ ] `confirmed`/`completed` = پرداخت؛ v1 `paid` = در حال بررسی
-- [ ] ذخیره `X-Starbot-Delivery` برای idempotency
-- [ ] پاسخ webhook زیر ۴ ثانیه
-- [ ] cron reconcile برای pending
+- [ ] `NOAPAY_API_KEY` و `NOAPAY_WEBHOOK_SECRET` را در env سرور قرار داده‌اید (نه در کد)
+- [ ] در داشبورد NoaPay: **return host** و **webhook URL** تنظیم شده است
+- [ ] اگر از حالت own-card استفاده می‌کنید: کارت تأیید‌شده + اتصال تلگرام
+- [ ] URL وب‌هوک عمومی `https://` است (نه localhost، نه IP خصوصی)
+- [ ] از `payment_url` برگشتی استفاده می‌کنید (نه ساخت دستی)
+- [ ] به کاربر `TotalToman` را نشان می‌دهید (نه `Amount`)
+- [ ] `invoice.confirmed`/`invoice.completed` = پرداخت‌شده؛ `status:"paid"` در v1 = در حال بررسی
+- [ ] `X-Starbot-Delivery` را برای idempotency ذخیره می‌کنید
+- [ ] هندلر وب‌هوک زیر ۴ ثانیه ۲۰۰ برمی‌گرداند
+- [ ] یک cron reconcile برای سفارش‌های pending دارید
 
 ---
 
 ## 📞 پشتیبانی
 
 - تلگرام: [@Dev_Parsi](https://t.me/Dev_Parsi)
-- سورس: [github.com/DevParsi/Api-Core/tree/NoaPay/noapay](https://github.com/DevParsi/Api-Core/tree/NoaPay/noapay)
+- سورس: [github.com/DevParsi/bundle-kit/tree/main/noapay](https://github.com/DevParsi/bundle-kit/tree/main/noapay)
 - مستندات NoaPay (فارسی): [https://noapay.org/docs](https://noapay.org/docs)
