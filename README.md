@@ -1,6 +1,4 @@
-# Api-Core
-
-# NoaPay Go SDK
+# Api-Core - NoaPay Go SDK
 
 Go SDK for the **NoaPay** card-to-card payment gateway — version `v1.0.0`.
 
