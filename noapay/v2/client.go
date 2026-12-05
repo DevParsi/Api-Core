@@ -3,162 +3,258 @@ package v2
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
-	"time"
+	"net/textproto"
+	"net/url"
 
-	"github.com/DevParsi/Api-Core/noapay"
+	"github.com/DevParsi/bundle-kit/noapay/v2"
 )
 
+// Client calls the NoaPay API v2. Requests are signed with the key's webhook
+// secret. It is safe for concurrent use.
 type Client struct {
-	cfg  *noapay.Config
-	http *http.Client
+	core   *noapay.Client
+	signer *Signer
 }
 
-func New(cfg *noapay.Config) *Client {
-	t := cfg.HTTPTimeout
-	if t == 0 {
-		t = 20
-	}
-	return &Client{cfg: cfg, http: &http.Client{Timeout: time.Duration(t) * time.Second}}
-}
-
-func (c *Client) signedDo(ctx context.Context, method, pathWithQuery string, jsonBody any, bodyReader io.Reader, contentType string, extraHeaders map[string]string, out any) error {
-	var raw []byte
-	if jsonBody != nil {
-		var err error
-		raw, err = json.Marshal(jsonBody)
-		if err != nil {
-			return err
-		}
-	}
-	fullPath := "/api/v2" + pathWithQuery
-	ts := nowTS()
-	nonce := newNonce()
-	var signBody []byte
-	if jsonBody != nil {
-		signBody = raw
-	}
-	sig := buildSignature(c.cfg.WebhookSecret, ts, nonce, method, fullPath, signBody)
-
-	var body io.Reader
-	if jsonBody != nil {
-		body = bytes.NewReader(raw)
-	} else if bodyReader != nil {
-		body = bodyReader
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.cfg.BaseURL+fullPath, body)
+// New creates a v2 client. The webhook secret from cfg is used for request
+// signing; without it, signing fails with SIGNING_SECRET_MISSING.
+func New(cfg *noapay.Config) (*Client, error) {
+	core, err := noapay.New(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("X-API-Key", c.cfg.APIKey)
-	req.Header.Set("X-Starbot-Timestamp", ts)
-	req.Header.Set("X-Starbot-Nonce", nonce)
-	req.Header.Set("X-Starbot-Request-Signature", sig)
-	if jsonBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	} else if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(resp.Body)
-
-	var env noapay.Envelope
-	if err := json.Unmarshal(respBytes, &env); err != nil {
-		return &noapay.APIError{StatusCode: resp.StatusCode, Code: "INVALID_RESPONSE", Message: string(respBytes)}
-	}
-	if !env.Success || resp.StatusCode >= 400 {
-		msg, code := "", ""
-		if env.Error != nil {
-			msg = *env.Error
-		}
-		if env.ErrorCode != nil {
-			code = *env.ErrorCode
-		}
-		return &noapay.APIError{StatusCode: resp.StatusCode, Code: code, Message: msg, Data: env.Data, RequestID: env.RequestID}
-	}
-	if out != nil && len(env.Data) > 0 {
-		return json.Unmarshal(env.Data, out)
-	}
-	return nil
+	return NewWith(core)
 }
 
+// NewWith shares an existing core client, reusing its transport and settings.
+func NewWith(core *noapay.Client) (*Client, error) {
+	if core == nil {
+		return nil, errors.New("noapay/v2: nil core client")
+	}
+	return &Client{core: core, signer: NewSigner(core.Config().WebhookSecret)}, nil
+}
+
+// do signs and sends one request under /api/v2.
+func (c *Client) do(ctx context.Context, req *noapay.Request) error {
+	req.Path = "/api/v2" + req.Path
+	req.Signer = c.signer
+	_, err := c.core.Do(ctx, req)
+	return err
+}
+
+func invalid(code, message string) error {
+	return &noapay.APIError{Code: code, Message: message}
+}
+
+// Capabilities calls GET /api/v2. It works even when the custom gateway is
+// disabled for the key.
 func (c *Client) Capabilities(ctx context.Context) (*Capabilities, error) {
 	var caps Capabilities
-	if err := c.signedDo(ctx, "GET", "", nil, nil, "", nil, &caps); err != nil {
+	if err := c.do(ctx, &noapay.Request{Method: http.MethodGet, Out: &caps}); err != nil {
 		return nil, err
 	}
 	return &caps, nil
 }
 
-type createResponse struct {
-	Invoice           Invoice `json:"invoice"`
-	ReusedOpenInvoice bool    `json:"reused_open_invoice"`
-}
-
-func (c *Client) CreateInvoice(ctx context.Context, req CreateRequest, idempotencyKey string) (*Invoice, bool, error) {
-	hdrs := map[string]string{}
-	if idempotencyKey != "" {
-		hdrs["Idempotency-Key"] = idempotencyKey
-	}
-	var resp createResponse
-	if err := c.signedDo(ctx, "POST", "/invoices", req, nil, "", hdrs, &resp); err != nil {
-		return nil, false, err
-	}
-	return &resp.Invoice, resp.ReusedOpenInvoice, nil
-}
-
-func (c *Client) GetInvoice(ctx context.Context, id string) (*Invoice, error) {
-	var resp struct {
-		Invoice Invoice `json:"invoice"`
-	}
-	if err := c.signedDo(ctx, "GET", "/invoices/"+id, nil, nil, "", nil, &resp); err != nil {
+// CreateInvoice calls POST /api/v2/invoices.
+//
+// idempotencyKey makes retries safe: the same key with the same body returns
+// the original response. Use your order id, for example "order-1001".
+func (c *Client) CreateInvoice(ctx context.Context, req CreateRequest, idempotencyKey string) (*Created, error) {
+	if err := req.Validate(); err != nil {
 		return nil, err
 	}
-	return &resp.Invoice, nil
-}
-
-func (c *Client) UploadReceipt(ctx context.Context, id string, file io.Reader, filename string) (*Invoice, error) {
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	part, err := mw.CreateFormFile("receipt", filename)
+	if err := ValidateIdempotencyKey(idempotencyKey); err != nil {
+		return nil, err
+	}
+	var created Created
+	err := c.do(ctx, &noapay.Request{
+		Method:         http.MethodPost,
+		Path:           "/invoices",
+		JSON:           req,
+		IdempotencyKey: idempotencyKey,
+		Out:            &created,
+	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.Copy(part, file); err != nil {
-		return nil, err
-	}
-	ct := mw.FormDataContentType()
-	if err := mw.Close(); err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Invoice Invoice `json:"invoice"`
-		Receipt string  `json:"receipt"`
-	}
-	if err := c.signedDo(ctx, "POST", "/invoices/"+id+"/receipt", nil, bytes.NewReader(buf.Bytes()), ct, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Invoice, nil
+	return &created, nil
 }
 
-func (c *Client) CancelInvoice(ctx context.Context, id string) (*Invoice, bool, error) {
-	var resp struct {
-		Invoice          Invoice `json:"invoice"`
-		AlreadyCancelled bool    `json:"already_cancelled"`
+// GetInvoice calls GET /api/v2/invoices/{id}.
+func (c *Client) GetInvoice(ctx context.Context, id string) (*Invoice, error) {
+	if id == "" {
+		return nil, invalid(noapay.CodeValidationError, "invoice id is required")
 	}
-	if err := c.signedDo(ctx, "POST", "/invoices/"+id+"/cancel", nil, nil, "", nil, &resp); err != nil {
-		return nil, false, err
+	var out struct {
+		Invoice Invoice `json:"invoice"`
 	}
-	return &resp.Invoice, resp.AlreadyCancelled, nil
+	if err := c.do(ctx, &noapay.Request{Method: http.MethodGet, Path: "/invoices/" + url.PathEscape(id), Out: &out}); err != nil {
+		return nil, err
+	}
+	return &out.Invoice, nil
+}
+
+// ListInvoices calls GET /api/v2/invoices, newest first.
+func (c *Client) ListInvoices(ctx context.Context, params ListParams) ([]Invoice, error) {
+	path := "/invoices"
+	if q := params.Values().Encode(); q != "" {
+		path += "?" + q
+	}
+	var out struct {
+		Invoices []Invoice `json:"invoices"`
+	}
+	if err := c.do(ctx, &noapay.Request{Method: http.MethodGet, Path: path, Out: &out}); err != nil {
+		return nil, err
+	}
+	return out.Invoices, nil
+}
+
+// UploadReceipt uploads a receipt image (JPEG, PNG or WebP, at most 10 MB) as
+// multipart/form-data. The signature covers the empty body, as the API
+// requires for multipart uploads.
+func (c *Client) UploadReceipt(ctx context.Context, id string, file io.Reader, filename string) (*ReceiptResult, error) {
+	if file == nil {
+		return nil, invalid(noapay.CodeNoFile, "receipt file is nil")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, MaxReceiptBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("noapay/v2: read receipt: %w", err)
+	}
+	return c.uploadReceipt(ctx, id, data, filename)
+}
+
+// UploadReceiptBytes uploads an in-memory receipt image.
+func (c *Client) UploadReceiptBytes(ctx context.Context, id string, data []byte, filename string) (*ReceiptResult, error) {
+	return c.uploadReceipt(ctx, id, data, filename)
+}
+
+func (c *Client) uploadReceipt(ctx context.Context, id string, data []byte, filename string) (*ReceiptResult, error) {
+	if id == "" {
+		return nil, invalid(noapay.CodeValidationError, "invoice id is required")
+	}
+	if len(data) == 0 {
+		return nil, invalid(noapay.CodeNoFile, "receipt file is empty")
+	}
+	if len(data) > MaxReceiptBytes {
+		return nil, invalid(noapay.CodeFileTooLarge, "receipt exceeds the 10 MB limit")
+	}
+	if filename == "" {
+		filename = "receipt.jpg"
+	}
+	header, err := receiptHeader(filename)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		return nil, fmt.Errorf("noapay/v2: build multipart: %w", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, fmt.Errorf("noapay/v2: build multipart: %w", err)
+	}
+	contentType := writer.FormDataContentType()
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("noapay/v2: build multipart: %w", err)
+	}
+	var out ReceiptResult
+	err = c.do(ctx, &noapay.Request{
+		Method:      http.MethodPost,
+		Path:        "/invoices/" + url.PathEscape(id) + "/receipt",
+		Body:        buf.Bytes(),
+		ContentType: contentType,
+		Out:         &out,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// UploadReceiptBase64 uploads a receipt as JSON {"receipt_base64": "…"}.
+// The JSON body must stay within 1 MB.
+func (c *Client) UploadReceiptBase64(ctx context.Context, id string, data []byte) (*ReceiptResult, error) {
+	if id == "" {
+		return nil, invalid(noapay.CodeValidationError, "invoice id is required")
+	}
+	if len(data) == 0 {
+		return nil, invalid(noapay.CodeNoFile, "receipt file is empty")
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	if len(encoded)+len(`{"receipt_base64":""}`) > MaxBase64ReceiptBytes {
+		return nil, invalid(noapay.CodeFileTooLarge, "base64 receipt body exceeds the 1 MB limit; use the multipart upload")
+	}
+	var out ReceiptResult
+	err := c.do(ctx, &noapay.Request{
+		Method: http.MethodPost,
+		Path:   "/invoices/" + url.PathEscape(id) + "/receipt",
+		JSON:   map[string]string{"receipt_base64": encoded},
+		Out:    &out,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ChangeCard requests a new card for an open invoice. Check
+// Invoice.CanChangeCard and CardChangeRetryAfter first.
+func (c *Client) ChangeCard(ctx context.Context, id string) (*Invoice, error) {
+	if id == "" {
+		return nil, invalid(noapay.CodeValidationError, "invoice id is required")
+	}
+	var out struct {
+		Invoice Invoice `json:"invoice"`
+	}
+	if err := c.do(ctx, &noapay.Request{Method: http.MethodPost, Path: "/invoices/" + url.PathEscape(id) + "/change-card", Out: &out}); err != nil {
+		return nil, err
+	}
+	return &out.Invoice, nil
+}
+
+// CancelInvoice cancels an open invoice. After a receipt has been uploaded the
+// API answers INVOICE_NOT_CANCELLABLE.
+func (c *Client) CancelInvoice(ctx context.Context, id string) (*CancelResult, error) {
+	if id == "" {
+		return nil, invalid(noapay.CodeValidationError, "invoice id is required")
+	}
+	var out CancelResult
+	if err := c.do(ctx, &noapay.Request{Method: http.MethodPost, Path: "/invoices/" + url.PathEscape(id) + "/cancel", Out: &out}); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetState fetches the invoice and maps it to [noapay.State].
+func (c *Client) GetState(ctx context.Context, id string) (noapay.State, *Invoice, error) {
+	inv, err := c.GetInvoice(ctx, id)
+	if err != nil {
+		return noapay.StatePending, nil, err
+	}
+	return inv.State(), inv, nil
+}
+
+// receiptHeader builds the multipart headers without hand-rolled escaping:
+// mime.FormatMediaType quotes filenames safely.
+func receiptHeader(filename string) (textproto.MIMEHeader, error) {
+	disposition := mime.FormatMediaType("form-data", map[string]string{
+		"name":     "receipt",
+		"filename": filename,
+	})
+	if disposition == "" {
+		return nil, fmt.Errorf("noapay/v2: invalid receipt filename %q", filename)
+	}
+	return textproto.MIMEHeader{
+		"Content-Disposition": {disposition},
+		"Content-Type":        {ReceiptContentType(filename)},
+	}, nil
 }

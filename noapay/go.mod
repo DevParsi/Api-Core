@@ -1,4 +1,4 @@
-module github.com/DevParsi/Api-Core/noapay
+module github.com/DevParsi/bundle-kit/noapay/v2
 
 go 1.22
 

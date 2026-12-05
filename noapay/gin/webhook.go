@@ -1,65 +1,59 @@
+// Package ginnoapay provides a Gin handler for NoaPay webhooks. It verifies the
+// signature over the raw body, deduplicates deliveries and acknowledges within
+// NoaPay's 4 second deadline.
 package ginnoapay
 
 import (
-	"encoding/json"
+	"io"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/DevParsi/Api-Core/noapay"
+
+	"github.com/DevParsi/bundle-kit/noapay/v2"
 )
 
-type DeliveryStore interface {
-	Seen(deliveryID string) (bool, error)
-}
+// HandlerOptions is the webhook configuration, identical to
+// [noapay.WebhookOptions].
+type HandlerOptions = noapay.WebhookOptions
 
-type HandlerOptions struct {
-	Secret        string
-	DeliveryStore DeliveryStore
-	OnEvent       func(evt *noapay.Event) error
-	Now           func() time.Time
-}
-
-func WebhookHandler(opts HandlerOptions) gin.HandlerFunc {
-	if opts.Now == nil {
-		opts.Now = time.Now
+// NewHandler builds a Gin handler and reports configuration errors.
+func NewHandler(opts HandlerOptions) (gin.HandlerFunc, error) {
+	webhook, err := noapay.NewWebhook(opts)
+	if err != nil {
+		return nil, err
 	}
+	limit := webhook.MaxBodyBytes()
 	return func(c *gin.Context) {
-		raw, err := c.GetRawData()
+		if c.Request.Method != http.MethodPost {
+			c.Header("Allow", http.MethodPost)
+			c.Status(http.StatusMethodNotAllowed)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
 		if err != nil {
 			c.Status(http.StatusBadRequest)
 			return
 		}
-		sig := c.GetHeader("X-Starbot-Signature-V2")
-		if err := noapay.VerifyWebhook(raw, sig, opts.Secret, opts.Now()); err != nil {
-			c.Status(http.StatusUnauthorized)
+		if int64(len(raw)) > limit {
+			c.Status(http.StatusRequestEntityTooLarge)
 			return
 		}
-		delivery := c.GetHeader("X-Starbot-Delivery")
-		if opts.DeliveryStore != nil && delivery != "" {
-			seen, err := opts.DeliveryStore.Seen(delivery)
-			if err != nil {
-				c.Status(http.StatusInternalServerError)
-				return
-			}
-			if seen {
-				c.Status(http.StatusOK)
-				return
-			}
-		}
-		var evt noapay.Event
-		if err := json.Unmarshal(raw, &evt); err != nil {
-			c.Status(http.StatusBadRequest)
+		result := webhook.Process(c.Request.Context(), raw, c.Request.Header)
+		if result.StatusCode != http.StatusOK {
+			c.Status(result.StatusCode)
 			return
 		}
-		if opts.OnEvent != nil {
-			done := make(chan error, 1)
-			go func() { done <- opts.OnEvent(&evt) }()
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-			}
-		}
-		c.Status(http.StatusOK)
+		c.String(http.StatusOK, "ok")
+	}, nil
+}
+
+// WebhookHandler is NewHandler for setups where the secret is known to be
+// configured. It panics when the options are invalid, which can only happen at
+// startup; use NewHandler to handle the error instead.
+func WebhookHandler(opts HandlerOptions) gin.HandlerFunc {
+	handler, err := NewHandler(opts)
+	if err != nil {
+		panic("ginnoapay: " + err.Error())
 	}
+	return handler
 }
